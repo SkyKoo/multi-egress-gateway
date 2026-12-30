@@ -1,0 +1,27 @@
+services:
+  multi-egress-gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: multi-egress-gateway:local
+    container_name: multi-egress-gateway
+    network_mode: host
+    restart: unless-stopped
+    cap_add:
+      - NET_ADMIN
+      - SYS_ADMIN
+    environment:
+      EGRESS_SLOTS: "${EGRESS_SLOTS:-}"
+      EGRESS_LISTEN_HOST: "${EGRESS_LISTEN_HOST:-127.0.0.1}"
+      EGRESS_HEALTH_ADDR: "${EGRESS_HEALTH_ADDR:-127.0.0.1:18090}"
+      EGRESS_AUTH_USER: "${EGRESS_AUTH_USER:-}"
+      EGRESS_AUTH_PASS: "${EGRESS_AUTH_PASS:-}"
+      EGRESS_DIAL_TIMEOUT: "${EGRESS_DIAL_TIMEOUT:-15s}"
+      EGRESS_NETNS_ENABLED: "${EGRESS_NETNS_ENABLED:-false}"
+      EGRESS_NIC: "${EGRESS_NIC:-}"
+      EGRESS_NETNS_CIDR_BASE: "${EGRESS_NETNS_CIDR_BASE:-10.200.0.0/16}"
+      EGRESS_NETNS_DNS: "${EGRESS_NETNS_DNS:-1.1.1.1,8.8.8.8}"
+      EGRESS_INTERNAL_ALLOW_CIDR: "${EGRESS_INTERNAL_ALLOW_CIDR:-}"
+    volumes:
+      - /run/netns:/var/run/netns:rshared
+      - /etc/netns:/etc/netns

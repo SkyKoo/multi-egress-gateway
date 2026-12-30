@@ -1,0 +1,15 @@
+[Unit]
+Description=Multi-Egress Gateway (Multi-IP HTTP CONNECT Proxy + L3 netns/SNAT)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/multi-egress-gateway/env
+ExecStart=/usr/local/bin/multi-egress-gateway serve
+Restart=on-failure
+RestartSec=3s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
