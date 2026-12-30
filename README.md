@@ -20,6 +20,28 @@ For each configured IPv4 slot, `multi-egress-gateway` exposes two matched exit p
 1. **Authenticated HTTP/HTTPS CONNECT proxy** (`<listen-host>:<proxy_port>`): binds every outbound dial strictly to the slot's IPv4 `LocalAddr`, with constant-time Basic Auth and SSRF blocking (rejects loopback, RFC 1918, CGNAT, link-local / cloud metadata `169.254.169.254`, and non-IPv4 destinations).
 2. **Transparent Linux L3 network namespace (`ip netns` + `veth` + `iptables SNAT`)**: provisions isolated namespaces (`egress-1`, `egress-2`, ...) with deterministic `/30` links, dedicated `MULTI_EGRESS_FWD` / `MULTI_EGRESS_NAT` chains, and per-namespace `/etc/netns/<name>/resolv.conf`. Processes launched via `ip netns exec <name> ...` exit through the slot's public IP with **native UDP/QUIC (HTTP/3)** and no `--proxy-server`.
 
+### How It Works
+
+```mermaid
+flowchart LR
+  API["API Client (HTTP/2 TCP)"] -->|"Basic Auth CONNECT :18101"| Proxy["multi-egress-gateway Proxy (LocalAddr 10.0.0.11)"]
+  Browser["Headless Browser (no --proxy-server, ip netns exec egress-1)"] -->|"TCP + UDP/QUIC"| Peer["egress-1 (meg1n: 10.200.0.2/30)"]
+  Peer -->|"veth pair"| HostVeth["Host (meg1h: 10.200.0.1/30)"]
+  HostVeth -->|"MULTI_EGRESS_FWD + SNAT"| NIC["Host NIC (10.0.0.11/32)"]
+  Proxy -->|"TCP src=10.0.0.11"| NIC
+  NIC -->|"Cloud 1:1 NAT"| PubIP["Slot 1 Reserved Public IP"]
+  HostVeth -.->|"Optional INTERNAL_ALLOW_CIDR (RAW ACCEPT + MASQUERADE)"| Bridge["Local Container Bridge"]
+```
+
+- **Same public IP across both paths**: On startup (`serve` / `apply-netns`), `multi-egress-gateway` ensures each slot's secondary private IPv4 (`<bind_ipv4>/32`) is attached to `EGRESS_NIC` without altering the host's primary IP or default route.
+  - **Proxy path (TCP)**: Every authenticated CONNECT or HTTP request resolves IPv4 destinations (blocking private/loopback/CGNAT/link-local addresses) and dials out with `net.Dialer{LocalAddr: <bind_ipv4>}`.
+  - **Transparent L3 `netns` path (TCP + UDP/QUIC)**: Each netns-enabled slot gets a deterministic `/30` point-to-point subnet carved from `EGRESS_NETNS_CIDR_BASE` (slot 1 → `10.200.0.1` / `10.200.0.2` over `meg1h` / `meg1n`, `lo` set `UP`, default route via host veth). Outbound packets exit `EGRESS_NIC` after `SNAT --to-source <bind_ipv4>`, so both paths carry the exact same source IP into the cloud VPC's 1:1 public IP mapping.
+- **Dedicated `iptables` chains (idempotently reconciled)**:
+  - `MULTI_EGRESS_FWD` (inserted at `FORWARD #1`): drops link-local / cloud metadata (`169.254.0.0/16`), allows `<host_veth> <-> EGRESS_NIC` (`ESTABLISHED,RELATED` on return), allows any operator-configured `EGRESS_INTERNAL_ALLOW_CIDR`, and default-drops all other lateral traffic from `<host_veth>`.
+  - `MULTI_EGRESS_NAT` (inserted at `POSTROUTING #1`): `SNAT --to-source <bind_ipv4>` for outbound traffic on `EGRESS_NIC`, plus `MASQUERADE` on internal bridge callbacks (`EGRESS_INTERNAL_ALLOW_CIDR`) so multi-homed containers never hit asymmetric routing or `rp_filter` drops.
+  - `MULTI_EGRESS_RAW` (inserted at `raw PREROUTING #1` only when `EGRESS_INTERNAL_ALLOW_CIDR` is set): accepts strictly-scoped `<host_veth> -> <allowed_cidr>` packets ahead of Docker 28+'s non-bridge `raw PREROUTING` drop rules while leaving conntrack active and external NIC traffic protected.
+- **Cross-container sharing & isolated DNS**: Mounting `/run/netns:/var/run/netns:rshared` and `/etc/netns:/etc/netns` propagates namespace handles and per-namespace `resolv.conf` files to the host and sibling containers (which mount both paths `:ro`). When a worker runs `ip netns exec <name> <cmd>`, `iproute2` enters the network namespace via `setns()` and bind-mounts `/etc/netns/<name>/resolv.conf` over `/etc/resolv.conf` in a private mount namespace — preserving native QUIC without modifying host DNS or passing `--proxy-server`.
+
 ### Quick Start (Docker)
 
 Configuration lives in [.env.example](.env.example); container build and runtime definitions live in [Dockerfile](Dockerfile) and [compose.yaml](compose.yaml).
@@ -101,6 +123,33 @@ go test -race -count=1 ./...
 
 1. **认证 HTTP/HTTPS CONNECT 代理端口**（`<listen-host>:<proxy_port>`）：供 API 客户端使用，出站连接严格绑定到对应槽位的私网 IPv4（`LocalAddr`），内置 Basic Auth 与 SSRF 拦截（屏蔽环回、私网、CGNAT、云元数据 `169.254.169.254` 及非 IPv4 目标）。
 2. **透明 Linux L3 网络命名空间（`ip netns` + `veth` + `iptables SNAT`）**：自动为每个槽位创建隔离命名空间（如 `egress-1`、`egress-2`）、`/30` 虚拟网卡对、独立 DNS（`/etc/netns/<name>/resolv.conf`）及专用 `iptables` 链。浏览器进程通过 `ip netns exec <name> ...` 启动，**无需传入 `--proxy-server`**，完整保留原生 TCP 与 UDP/QUIC（HTTP/3）并通过同一公网 IP 出网。
+
+### 实现原理
+
+```mermaid
+flowchart LR
+  API["API 客户端 (HTTP/2 TCP)"] -->|"Basic Auth CONNECT :18101"| Proxy["multi-egress-gateway 代理 (LocalAddr 10.0.0.11)"]
+  Browser["无头浏览器 (无 --proxy-server, ip netns exec egress-1)"] -->|"TCP + UDP/QUIC"| Peer["egress-1 (meg1n: 10.200.0.2/30)"]
+  Peer -->|"veth 虚拟网线"| HostVeth["宿主机 (meg1h: 10.200.0.1/30)"]
+  HostVeth -->|"MULTI_EGRESS_FWD + SNAT"| NIC["宿主机出网网卡 (10.0.0.11/32)"]
+  Proxy -->|"TCP 源地址=10.0.0.11"| NIC
+  NIC -->|"云 VPC 1:1 NAT"| PubIP["槽位 1 独立公网 IP"]
+  HostVeth -.->|"可选 INTERNAL_ALLOW_CIDR (RAW ACCEPT + MASQUERADE)"| Bridge["本机容器网桥"]
+```
+
+1. **双通道为何能精准落到同一个公网 IP**
+   - 启动时（`serve` / `apply-netns`），程序幂等检查并把各槽位的辅助私网 IP（`<bind_ipv4>/32`）挂到 `EGRESS_NIC` 上，完全不改宿主机主 IP 和默认路由。
+   - **代理通道（TCP）**：校验 Basic Auth 与 IPv4 SSRF 策略（拦截私网/环回/CGNAT/云元数据）后，底层通过 `net.Dialer{LocalAddr: <bind_ipv4>}` 强制以该槽位辅助私网 IP 发起出站连接。
+   - **透明 L3 `netns` 通道（TCP + UDP/QUIC）**：从 `EGRESS_NETNS_CIDR_BASE` 为每个槽位按序号切出确定性 `/30` 点对点子网（例如槽位 1 分配 `meg1h` `10.200.0.1/30` ↔ `meg1n` `10.200.0.2/30`），在命名空间内拉起 `lo` 并将默认路由指向 `meg1h`。命名空间内的全部三层流量（TCP、UDP、QUIC、ICMP）经 `EGRESS_NIC` 离开宿主机时由 `SNAT --to-source <bind_ipv4>` 改写源地址。两端出网卡时的源私网 IP 完全一致，经云厂商 1:1 NAT 映射后即呈现为同一个独立公网 IP。
+
+2. **三条专用 `iptables` 链的分工（启动时幂等清空重建，卸载时完整清理）**
+   - **`MULTI_EGRESS_FWD`**（挂在 `filter FORWARD` 第 1 位）：按顺序拦截链路本地与云元数据 `169.254.0.0/16` → 放行已配置的 `EGRESS_INTERNAL_ALLOW_CIDR` 内部回调及其回包 → 放行 `<host_veth> <-> EGRESS_NIC` 公网流量与 `ESTABLISHED,RELATED` 回包 → 末尾对 `<host_veth>` 做默认 `DROP`，阻止任何未授权横向访问。
+   - **`MULTI_EGRESS_NAT`**（挂在 `nat POSTROUTING` 第 1 位）：出 `EGRESS_NIC` 的流量做 `SNAT --to-source <bind_ipv4>`；发往 `EGRESS_INTERNAL_ALLOW_CIDR`（非外网网卡）的内部回调流量做 `MASQUERADE`，避免同时接入多个 Docker 网络的目标容器触发非对称路由或 `rp_filter` 丢包。
+   - **`MULTI_EGRESS_RAW`**（仅配置 `EGRESS_INTERNAL_ALLOW_CIDR` 时挂在 `raw PREROUTING` 第 1 位）：Docker 28+ 默认在 `raw PREROUTING` 丢弃来自非网桥接口直达容器私网 IP 的报文；该链仅对 `<host_veth> -> <allowed_cidr>` 显式 `ACCEPT`（保留 conntrack，不影响外网网卡的原有防护）。
+
+3. **跨容器复用 `netns` 与独立 DNS 机制**
+   - 网关容器通过 `/run/netns:/var/run/netns:rshared` 与 `/etc/netns:/etc/netns` 将命名空间句柄与每命名空间 `resolv.conf` 传播到宿主机；同机工作容器只需以只读（`:ro`）挂载这两个目录即可看到全部 `egress-*`。
+   - 执行 `ip netns exec <name> <cmd>` 时，`iproute2` 会通过 `setns()` 切换目标进程的网络命名空间，并在进程私有挂载命名空间内把 `/etc/netns/<name>/resolv.conf` 自动绑定覆盖到 `/etc/resolv.conf`——既不会污染宿主机或容器本身配置，又让浏览器无需 `--proxy-server` 直接完成原生 QUIC/HTTP3 建连。
 
 ### 快速启动（Docker）
 
