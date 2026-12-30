@@ -72,6 +72,7 @@ func TestApplyCreatesNetnsVethIPTablesAndResolv(t *testing.T) {
 			"ip link show dev meg2h":                                        {err: errors.New("does not exist")},
 			"iptables -w 5 -C FORWARD -j MULTI_EGRESS_FWD":                  {err: errors.New("no chain")},
 			"iptables -w 5 -t nat -C POSTROUTING -j MULTI_EGRESS_NAT":       {err: errors.New("no chain")},
+			"iptables -w 5 -t raw -C PREROUTING -j MULTI_EGRESS_RAW":        {err: errors.New("no chain")},
 		},
 	}
 
@@ -97,6 +98,8 @@ func TestApplyCreatesNetnsVethIPTablesAndResolv(t *testing.T) {
 		"ip netns exec egress-1 ip route replace default via 10.200.0.1 dev meg1n",
 		"iptables -w 5 -I FORWARD 1 -j MULTI_EGRESS_FWD",
 		"iptables -w 5 -t nat -I POSTROUTING 1 -j MULTI_EGRESS_NAT",
+		"iptables -w 5 -t raw -I PREROUTING 1 -j MULTI_EGRESS_RAW",
+		"iptables -w 5 -t raw -A MULTI_EGRESS_RAW -i meg1h -s 10.200.0.2/32 -d 192.0.2.0/24 -j ACCEPT",
 		"iptables -w 5 -A MULTI_EGRESS_FWD -i meg1h -d 169.254.0.0/16 -j DROP",
 		"iptables -w 5 -t nat -A MULTI_EGRESS_NAT -s 10.200.0.2/32 -d 192.0.2.0/24 ! -o eth0 -j MASQUERADE",
 		"iptables -w 5 -t nat -A MULTI_EGRESS_NAT -s 10.200.0.2/32 -o eth0 -j SNAT --to-source 198.51.100.11",

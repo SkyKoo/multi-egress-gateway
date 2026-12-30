@@ -28,7 +28,7 @@ Run a command transparently through a provisioned namespace (preserves TCP, UDP,
 ip netns exec egress-1 curl -s https://api.ipify.org
 ```
 
-Sibling worker containers can execute inside the same namespaces by mounting `/run/netns:/var/run/netns:ro` and `/etc/netns:/etc/netns:ro` (with `iproute2` installed and `CAP_SYS_ADMIN`).
+Sibling worker containers can execute inside the same namespaces by mounting `/run/netns:/var/run/netns:ro` and `/etc/netns:/etc/netns:ro` (with `iproute2` installed, `CAP_SYS_ADMIN`, and `security_opt: [apparmor:unconfined]` on AppArmor-enabled hosts).
 
 ## CLI Usage
 

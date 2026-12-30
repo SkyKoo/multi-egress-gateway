@@ -18,6 +18,7 @@ import (
 const (
 	FilterChain = "MULTI_EGRESS_FWD"
 	NATChain    = "MULTI_EGRESS_NAT"
+	RawChain    = "MULTI_EGRESS_RAW"
 )
 
 // Runner abstracts external command execution for deterministic unit testing.
@@ -353,6 +354,24 @@ func (m *Manager) applyIPTables(ctx context.Context, cfg *config.Config) error {
 		}
 	}
 
+	// On Docker 28+, raw PREROUTING drops traffic arriving on non-bridge interfaces
+	// destined for container bridge IPs. When InternalAllowCIDR is explicitly set,
+	// accept strictly-scoped veth -> allowed CIDR packets ahead of Docker's raw rule
+	// (leaving external NIC traffic protected and conntrack enabled).
+	if len(cfg.InternalAllowCIDR) > 0 {
+		_, _ = m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-N", RawChain)
+		if out, err := m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-F", RawChain); err != nil {
+			return fmt.Errorf("flush %s: %w (%s)", RawChain, err, out)
+		}
+		if _, err := m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-C", "PREROUTING", "-j", RawChain); err != nil {
+			if out, err := m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-I", "PREROUTING", "1", "-j", RawChain); err != nil {
+				return fmt.Errorf("hook %s into raw PREROUTING: %w (%s)", RawChain, err, out)
+			}
+		}
+	} else {
+		m.removeRawChain(ctx)
+	}
+
 	for _, slot := range cfg.Slots {
 		if slot.NetNS == "" {
 			continue
@@ -368,6 +387,10 @@ func (m *Manager) applyIPTables(ctx context.Context, cfg *config.Config) error {
 		// Optional allow-listed internal subnets (e.g. local Docker callback endpoints).
 		for _, cidr := range cfg.InternalAllowCIDR {
 			cidrStr := cidr.String()
+			if out, err := m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-A", RawChain,
+				"-i", slot.HostVeth, "-s", peerCIDR, "-d", cidrStr, "-j", "ACCEPT"); err != nil {
+				return fmt.Errorf("add raw internal accept for %s: %w (%s)", slot.Name, err, out)
+			}
 			if out, err := m.runner.Run(ctx, "iptables", "-w", "5", "-A", FilterChain,
 				"-i", slot.HostVeth, "-s", peerCIDR, "-d", cidrStr, "-j", "ACCEPT"); err != nil {
 				return fmt.Errorf("add internal forward out for %s: %w (%s)", slot.Name, err, out)
@@ -425,5 +448,16 @@ func (m *Manager) removeIPTables(ctx context.Context) error {
 	}
 	_, _ = m.runner.Run(ctx, "iptables", "-w", "5", "-t", "nat", "-F", NATChain)
 	_, _ = m.runner.Run(ctx, "iptables", "-w", "5", "-t", "nat", "-X", NATChain)
+	m.removeRawChain(ctx)
 	return nil
+}
+
+func (m *Manager) removeRawChain(ctx context.Context) {
+	for i := 0; i < 8; i++ {
+		if _, err := m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-D", "PREROUTING", "-j", RawChain); err != nil {
+			break
+		}
+	}
+	_, _ = m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-F", RawChain)
+	_, _ = m.runner.Run(ctx, "iptables", "-w", "5", "-t", "raw", "-X", RawChain)
 }
